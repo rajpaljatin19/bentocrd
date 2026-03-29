@@ -1,0 +1,120 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-credentials
+  namespace: default
+data:
+  bootstrap-servers: "kafka-broker:9092"
+  topic: "input-topic"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kafka-auth
+  namespace: default
+type: Opaque
+stringData:
+  username: kafka-user
+  password: kafka-password
+---
+apiVersion: bento.bentocrd.dev/v1beta1
+kind: BentoPipeline
+metadata:
+  name: kafka-csv-pipeline
+  namespace: default
+spec:
+  # Render configuration
+  image: jeffail/benthos:latest
+  imagePullPolicy: IfNotPresent
+  replicas: 2
+
+  # Input configuration - reads from Kafka
+  input:
+    type: kafka
+    config:
+      addresses:
+        - kafka-broker:9092
+      topics:
+        - input-topic
+      consumer_group: bentocrd-consumer
+      start_from_oldest: false
+
+  # Output configuration - writes to CSV file
+  output:
+    type: file
+    config:
+      path: /output/data-${!timestamp_unix}.csv
+
+  # Data transformation pipeline using Bloblang
+  pipeline:
+    definition: |
+      # Parse incoming JSON
+      root = this
+      root.processed_at = now()
+      
+      # Extract and transform fields
+      root.name = (this.first_name + " " + this.last_name).string()
+      root.email = this.email.string()
+      root.age = this.age.number()
+      
+      # Remove original fields
+      root = root.without("first_name", "last_name")
+      
+      # Format as CSV
+      root = @csv.format(root)
+
+  # Intermediate buffering configuration
+  buffer:
+    type: memory
+    config:
+      max_in_flight: 100
+
+  # Enable metrics collection
+  metrics: true
+  logLevel: info
+
+  # Resource allocation
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+  # Rolling update strategy
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+  # Environment variables
+  env:
+    - name: LOG_LEVEL
+      value: info
+    - name: ENVIRONMENT
+      value: production
+
+  # Environment variables from ConfigMap
+  envFrom:
+    - configMapRef:
+        name: kafka-credentials
+    - secretRef:
+        name: kafka-auth
+
+  # Kubernetes scheduling
+  serviceAccount: bentocrd-pipeline
+  nodeSelector:
+    node-type: processing
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: bentopipeline
+                  operator: In
+                  values:
+                    - kafka-csv-pipeline
+            topologyKey: kubernetes.io/hostname
