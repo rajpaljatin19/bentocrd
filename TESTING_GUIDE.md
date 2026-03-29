@@ -467,12 +467,12 @@ EOF
 ```
 Error from server (Forbidden): error when creating "STDIN": admission webhook 
 "vbentopipeline-v1beta1.kb.io" denied the request: 
-spec.pipeline.definition: Invalid value: "root = [this": 
-Bloblang definition has unmatched brackets
+spec.pipeline.definition: Invalid value: "root = [this": unmatched opening bracket
 ```
 
 **What this means**:
 - Webhook detected the unmatched opening bracket `[`
+- Error message specifies `opening bracket` (left side is unmatched)
 - Validation rejected the resource before it could be stored
 
 ✅ **Bracket validation working!**
