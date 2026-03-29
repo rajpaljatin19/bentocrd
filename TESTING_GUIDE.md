@@ -392,11 +392,17 @@ EOF
 
 **Expected result**: 
 ```
-BentoPipeline "invalid-pipeline" is invalid:
-  spec.input: Required value
+Error from server (Forbidden): error when creating "STDIN": admission webhook 
+"vbentopipeline-v1beta1.kb.io" denied the request: 
+spec.input: Required value
 ```
 
-✅ **The webhook caught the error!** This prevents invalid configurations.
+**What this means**:
+- `Forbidden` = Webhook validation rejected the resource
+- `spec.input: Required value` = The field that's missing
+- Request never reached Kubernetes etcd (validation happened first)
+
+✅ **The webhook caught the error!** This prevents invalid configurations from being stored.
 
 ### Step 8.2: Test Bloblang syntax validation
 
@@ -422,12 +428,18 @@ EOF
 
 **Expected result**:
 ```
-BentoPipeline "bad-syntax" is invalid:
-  spec.pipeline.definition: Invalid value: "root = |": 
-  Bloblang definition has invalid syntax
+Error from server (Forbidden): error when creating "STDIN": admission webhook 
+"vbentopipeline-v1beta1.kb.io" denied the request: 
+spec.pipeline.definition: Invalid value: "root = |": line 1 appears to have 
+an incomplete expression ending with '|'
 ```
 
-✅ **Syntax validation is working!**
+**What this means**:
+- `Forbidden` = Webhook validation rejected the resource (expected)
+- `Invalid value: "root = |"` = The exact value that failed validation
+- `line 1 appears to have an incomplete expression` = Detailed syntax error explanation
+
+✅ **Bloblang syntax validation is working correctly!**
 
 ### Step 8.3: Test bracket matching
 
@@ -453,8 +465,15 @@ EOF
 
 **Expected result**:
 ```
-Bloblang definition has unbalanced brackets
+Error from server (Forbidden): error when creating "STDIN": admission webhook 
+"vbentopipeline-v1beta1.kb.io" denied the request: 
+spec.pipeline.definition: Invalid value: "root = [this": 
+Bloblang definition has unmatched brackets
 ```
+
+**What this means**:
+- Webhook detected the unmatched opening bracket `[`
+- Validation rejected the resource before it could be stored
 
 ✅ **Bracket validation working!**
 
