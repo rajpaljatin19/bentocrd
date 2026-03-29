@@ -28,9 +28,25 @@ kubectl cluster-info --context kind-bentocrd
 kubectl create namespace bentocrd-system
 
 # Create webhook certificate (required for validation webhook)
-openssl genrsa -out tls.key 2048 2>/dev/null
-openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
-  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc" 2>/dev/null
+# ⚠️ IMPORTANT: Must include Subject Alternative Names (SANs) for modern Kubernetes
+cat > /tmp/webhook-cert.conf << 'CONF'
+[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+
+[req_distinguished_name]
+CN = bentocrd-webhook-service.bentocrd-system.svc
+
+[v3_req]
+subjectAltName = DNS:bentocrd-webhook-service.bentocrd-system.svc,DNS:bentocrd-webhook-service.bentocrd-system,DNS:bentocrd-webhook-service
+CONF
+
+openssl req -new -x509 -days 365 -keyout tls.key -out tls.crt \
+  -nodes -config /tmp/webhook-cert.conf -extensions v3_req 2>/dev/null
+rm /tmp/webhook-cert.conf
 
 # Create the secret
 kubectl create secret tls webhook-server-cert \
@@ -122,9 +138,25 @@ kubectl create namespace bentocrd-system
 # See https://cert-manager.io/docs/installation/
 
 # Option 2: Create self-signed certificate (quick testing)
-openssl genrsa -out tls.key 2048
-openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
-  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc"
+# ⚠️ IMPORTANT: Must include Subject Alternative Names (SANs) for modern Kubernetes
+cat > /tmp/webhook-cert.conf << 'CONF'
+[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+
+[req_distinguished_name]
+CN = bentocrd-webhook-service.bentocrd-system.svc
+
+[v3_req]
+subjectAltName = DNS:bentocrd-webhook-service.bentocrd-system.svc,DNS:bentocrd-webhook-service.bentocrd-system,DNS:bentocrd-webhook-service
+CONF
+
+openssl req -new -x509 -days 365 -keyout tls.key -out tls.crt \
+  -nodes -config /tmp/webhook-cert.conf -extensions v3_req
+rm /tmp/webhook-cert.conf
 
 kubectl create secret tls webhook-server-cert \
   --cert=tls.crt \
@@ -478,13 +510,36 @@ kubectl delete pods -n bentocrd-system --all
 
 **Solution**:
 ```bash
-# Create webhook certificate if missing:
-openssl genrsa -out tls.key 2048 2>/dev/null && \
-openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
-  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc" 2>/dev/null && \
+# Create webhook certificate with SANs (required for validation webhook):
+cat > /tmp/webhook-cert.conf << 'CONF'
+[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+
+[req_distinguished_name]
+CN = bentocrd-webhook-service.bentocrd-system.svc
+
+[v3_req]
+subjectAltName = DNS:bentocrd-webhook-service.bentocrd-system.svc,DNS:bentocrd-webhook-service.bentocrd-system,DNS:bentocrd-webhook-service
+CONF
+
+openssl req -new -x509 -days 365 -keyout tls.key -out tls.crt \
+  -nodes -config /tmp/webhook-cert.conf -extensions v3_req 2>/dev/null
+
 kubectl create secret tls webhook-server-cert \
-  --cert=tls.crt --key=tls.key -n bentocrd-system && \
-rm tls.key tls.crt
+  --cert=tls.crt --key=tls.key -n bentocrd-system
+
+rm /tmp/webhook-cert.conf tls.key tls.crt
+
+# Patch ValidatingWebhook with CA certificate:
+CA_CERT=$(kubectl get secret webhook-server-cert -n bentocrd-system \
+  -o jsonpath='{.data.tls\.crt}') && \
+kubectl patch validatingwebhookconfigurations bentocrd-validating-webhook-configuration \
+  --type='json' \
+  -p="[{\"op\": \"add\", \"path\": \"/webhooks/0/clientConfig/caBundle\", \"value\":\"$CA_CERT\"}]"
 
 # Restart pods
 kubectl delete pods -n bentocrd-system --all
@@ -515,6 +570,55 @@ kubectl get pods -n bentocrd-system
 
 # Check webhook logs
 kubectl logs -n bentocrd-system deployment/bentocrd-controller-manager | grep -i webhook
+```
+
+### Error: Webhook validation fails with `x509: certificate relies on legacy Common Name field` or `certificate signed by unknown authority`
+
+**Cause**: Certificate doesn't have Subject Alternative Names (SANs), or CA bundle not in ValidatingWebhookConfiguration
+
+**Solution**:
+```bash
+# Recreate certificate WITH SANs:
+cat > /tmp/webhook-cert.conf << 'CONF'
+[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+
+[req_distinguished_name]
+CN = bentocrd-webhook-service.bentocrd-system.svc
+
+[v3_req]
+subjectAltName = DNS:bentocrd-webhook-service.bentocrd-system.svc,DNS:bentocrd-webhook-service.bentocrd-system,DNS:bentocrd-webhook-service
+CONF
+
+openssl req -new -x509 -days 365 -keyout tls.key -out tls.crt \
+  -nodes -config /tmp/webhook-cert.conf -extensions v3_req
+
+# Update secret
+kubectl delete secret webhook-server-cert -n bentocrd-system
+kubectl create secret tls webhook-server-cert \
+  --cert=tls.crt --key=tls.key -n bentocrd-system
+
+# Add CA certificate to ValidatingWebhookConfiguration
+CA_CERT=$(cat tls.crt | base64 | tr -d '\n') && \
+kubectl patch validatingwebhookconfigurations bentocrd-validating-webhook-configuration \
+  --type='json' \
+  -p="[{\"op\": \"add\", \"path\": \"/webhooks/0/clientConfig/caBundle\", \"value\":\"$CA_CERT\"}]"
+
+# Clean up
+rm /tmp/webhook-cert.conf tls.key tls.crt
+
+# Restart controller
+kubectl delete pods -n bentocrd-system --all
+```
+
+**Verification**:
+```bash
+# Try creating a pipeline again
+kubectl apply -f config/samples/bentopipeline-example.yaml
 ```
 
 ---
