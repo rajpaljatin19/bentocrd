@@ -250,12 +250,24 @@ kubectl get crd | grep bento
 
 ### Step 6.5: Deploy the controller
 
+⚠️ **IMPORTANT**: The default image in config/manager/manager.yaml is `controller:latest` (a placeholder).  
+You MUST use `bentocrd:v0.1.0` that you built and loaded into Kind.
+
 ```bash
 # Create namespace for the operator
 kubectl create namespace bentocrd-system
 
 # Deploy using Kustomize
 kubectl apply -k config/default/ -n bentocrd-system
+
+# CRITICAL: Patch the image to use the one you built
+# (config/manager/manager.yaml defaults to controller:latest, which doesn't exist)
+kubectl set image deployment/bentocrd-controller-manager \
+  manager=bentocrd:v0.1.0 -n bentocrd-system
+
+# Also ensure imagePullPolicy is set correctly for local Kind cluster
+kubectl patch deployment bentocrd-controller-manager -n bentocrd-system \
+  -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","imagePullPolicy":"IfNotPresent"}]}}}}'
 
 # Wait for it to be ready
 kubectl wait --for=condition=available --timeout=300s \
@@ -265,6 +277,8 @@ kubectl wait --for=condition=available --timeout=300s \
 
 **What this does**:
 - Creates the controller Deployment
+- Patches the image to use your built image (bentocrd:v0.1.0)
+- Sets imagePullPolicy to IfNotPresent (uses local docker image in Kind)
 - Controller watches for BentoPipeline resources
 - Sets up RBAC permissions
 - Creates webhook service
@@ -272,6 +286,8 @@ kubectl wait --for=condition=available --timeout=300s \
 **Verify deployment**:
 ```bash
 kubectl get pods -n bentocrd-system
+# Should show: 1/1 Running (not ErrImagePull)
+
 kubectl logs -n bentocrd-system -l app=bentocrd-controller -f
 ```
 

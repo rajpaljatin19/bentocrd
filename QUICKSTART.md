@@ -71,13 +71,19 @@ kubectl get crds | grep bentopipeline
 # Deploy with Kustomize (sets up all RBAC, webhook, etc.)
 kubectl apply -k config/default/ -n bentocrd-system
 
+# ⚠️ IMPORTANT: Fix the image reference
+# Default image in config/manager/manager.yaml is controller:latest (a placeholder)
+# You must use bentocrd:v0.1.0 that you built and loaded
+kubectl set image deployment/bentocrd-controller-manager \
+  manager=bentocrd:v0.1.0 -n bentocrd-system
+
 # Patch imagePullPolicy for local development
 # (Otherwise it tries to pull from registry instead of using local image)
 kubectl patch deployment bentocrd-controller-manager \
   -n bentocrd-system \
   -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","imagePullPolicy":"IfNotPresent"}]}}}}'
 
-# Delete the old pod to force restart with the patch
+# Delete the old pod to force restart with the patches
 kubectl delete pods -n bentocrd-system --all
 
 # Wait for controller to be ready (should take ~30 seconds)
@@ -156,8 +162,14 @@ kubectl get crds | grep bentopipeline
 #### Step 4: Deploy the Controller
 
 ```bash
-# Deploy with your registry image
+# Deploy with Kustomize (sets up all RBAC, webhook, etc.)
 kubectl apply -k config/default/ -n bentocrd-system
+
+# ⚠️ FIX IMAGE REFERENCE
+# Default image in config/manager/manager.yaml is controller:latest (a placeholder)
+# Update it to your registry image (the one you pushed in previous steps)
+kubectl set image deployment/bentocrd-controller-manager \
+  manager=<YOUR-REGISTRY>/bentocrd:v0.1.0 -n bentocrd-system
 
 # Wait for controller to be ready
 kubectl wait --for=condition=available --timeout=300s \
@@ -166,6 +178,12 @@ kubectl wait --for=condition=available --timeout=300s \
 
 # Verify controller is running
 kubectl get pods -n bentocrd-system
+```
+
+**Example** (if you pushed to ghcr.io):
+```bash
+kubectl set image deployment/bentocrd-controller-manager \
+  manager=ghcr.io/your-username/bentocrd:v0.1.0 -n bentocrd-system
 ```
 
 ---
