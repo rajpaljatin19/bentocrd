@@ -1,14 +1,61 @@
 # Quick Start Guide
 
 ## Prerequisites
-- Kubernetes 1.20+
+- Kubernetes 1.20+ (or Kind for local testing)
 - kubectl configured
 - Docker (for building images)
 - Go 1.21+ (for development)
+- openssl (for certificate generation)
 
 ## 5-Minute Quick Start
 
-### 1. Deploy the CRD
+### Option A: Local Testing with Kind
+
+#### Step 1: Create a Kind Cluster
+
+```bash
+# Create a local Kubernetes cluster in Docker
+kind create cluster --name bentocrd
+
+# Verify it's running
+kubectl cluster-info --context kind-bentocrd
+```
+
+#### Step 2: Create Namespace and Certificate
+
+```bash
+# Create namespace for the operator
+kubectl create namespace bentocrd-system
+
+# Create webhook certificate (required for validation webhook)
+openssl genrsa -out tls.key 2048 2>/dev/null
+openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
+  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc" 2>/dev/null
+
+# Create the secret
+kubectl create secret tls webhook-server-cert \
+  --cert=tls.crt \
+  --key=tls.key \
+  -n bentocrd-system
+
+# Clean up temp files
+rm tls.key tls.crt
+```
+
+#### Step 3: Build and Load Image
+
+```bash
+# Build the controller image
+make docker-build IMG=bentocrd:v0.1.0
+
+# Load it into Kind cluster (so it doesn't try to pull from registry)
+kind load docker-image bentocrd:v0.1.0 --name bentocrd
+
+# Verify it's loaded
+kind get images --name bentocrd | grep bentocrd
+```
+
+#### Step 4: Deploy the CRD
 
 ```bash
 # Install the BentoPipeline CRD
@@ -18,76 +65,457 @@ kubectl apply -f config/crd/bases/bento.bentocrd.dev_bentopipelines.yaml
 kubectl get crds | grep bentopipeline
 ```
 
-### 2. Deploy the Controller
+#### Step 5: Deploy the Controller
 
 ```bash
-# Build and deploy controller
-make docker-build docker-push IMG=<your-registry>/bentocrd:v0.1.0
-make deploy IMG=<your-registry>/bentocrd:v0.1.0
+# Deploy with Kustomize (sets up all RBAC, webhook, etc.)
+kubectl apply -k config/default/ -n bentocrd-system
+
+# Patch imagePullPolicy for local development
+# (Otherwise it tries to pull from registry instead of using local image)
+kubectl patch deployment bentocrd-controller-manager \
+  -n bentocrd-system \
+  -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","imagePullPolicy":"IfNotPresent"}]}}}}'
+
+# Delete the old pod to force restart with the patch
+kubectl delete pods -n bentocrd-system --all
+
+# Wait for controller to be ready (should take ~30 seconds)
+kubectl wait --for=condition=available --timeout=300s \
+  deployment/bentocrd-controller-manager \
+  -n bentocrd-system
+
+# Verify controller is running
+kubectl get pods -n bentocrd-system
+# Should show: bentocrd-controller-manager-xxxx   1/1     Running
+```
+
+#### Step 6: Verify Controller Logs
+
+```bash
+# Check controller started successfully
+kubectl logs -n bentocrd-system deployment/bentocrd-controller-manager --tail=20
+
+# Should show:
+# - "Starting EventSource" for BentoPipeline
+# - "Starting Controller"
+# - "Serving webhook server"
+```
+
+---
+
+### Option B: Deploy to Production Kubernetes Cluster
+
+#### Step 1: Create Namespace and Certificate
+
+```bash
+# Create namespace for the operator
+kubectl create namespace bentocrd-system
+
+# Option 1: Use cert-manager (recommended for production)
+# See https://cert-manager.io/docs/installation/
+
+# Option 2: Create self-signed certificate (quick testing)
+openssl genrsa -out tls.key 2048
+openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
+  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc"
+
+kubectl create secret tls webhook-server-cert \
+  --cert=tls.crt \
+  --key=tls.key \
+  -n bentocrd-system
+
+rm tls.key tls.crt
+```
+
+#### Step 2: Build and Push Image
+
+```bash
+# Set your registry (Docker Hub, GCR, ECR, etc.)
+export REGISTRY=docker.io
+export USERNAME=your-username
+export IMAGE=$REGISTRY/$USERNAME/bentocrd:v0.1.0
+
+# Build and push
+make docker-build docker-push IMG=$IMAGE
+
+# Verify it's available
+docker pull $IMAGE
+```
+
+#### Step 3: Deploy the CRD
+
+```bash
+# Install the BentoPipeline CRD
+kubectl apply -f config/crd/bases/bento.bentocrd.dev_bentopipelines.yaml
+
+# Verify CRD installation
+kubectl get crds | grep bentopipeline
+```
+
+#### Step 4: Deploy the Controller
+
+```bash
+# Deploy with your registry image
+kubectl apply -k config/default/ -n bentocrd-system
+
+# Wait for controller to be ready
+kubectl wait --for=condition=available --timeout=300s \
+  deployment/bentocrd-controller-manager \
+  -n bentocrd-system
 
 # Verify controller is running
 kubectl get pods -n bentocrd-system
 ```
 
-### 3. Create Your First Pipeline
+---
+
+## Create Your First Pipeline
+
+### Step 1: Create a Simple File-Based Pipeline
 
 ```bash
-# Create a simple Kafka to HTTP pipeline
+# Create a simple test pipeline that reads and writes files
 kubectl apply -f - <<EOF
 apiVersion: bento.bentocrd.dev/v1beta1
 kind: BentoPipeline
 metadata:
-  name: quickstart
+  name: my-first-pipeline
+  namespace: default
 spec:
+  image: jeffail/benthos:latest
   replicas: 1
   
   input:
-    type: kafka
-    config:
-      addresses:
-        - kafka-broker:9092
-      topics:
-        - quickstart
-      consumer_group: bentocrd-quickstart
+    type: file
+    config: |
+      {
+        "paths": ["/tmp/input.txt"]
+      }
   
   output:
-    type: http_client
-    config:
-      url: https://httpbin.org/post
-      verb: POST
+    type: file
+    config: |
+      {
+        "path": "/tmp/output.txt"
+      }
   
   pipeline:
     definition: |
       root = this
-      root.timestamp = now()
+EOF
+
+# Verify it was created
+kubectl get bentopipelines
+# Should show: my-first-pipeline
+
+# Check status
+kubectl describe bentopipeline my-first-pipeline
+
+# View the generated Deployment
+kubectl get deployments
+kubectl get configmap my-first-pipeline-config -o yaml
+```
+
+### Step 2: Verify Everything is Working
+
+```bash
+# Check if the pod is running
+kubectl get pods -l app=my-first-pipeline
+
+# View pod logs
+kubectl logs my-first-pipeline-<pod-hash>
+
+# Watch status in real-time
+kubectl get bentopipelines -w
+```
+
+### Step 3: Test Webhook Validation
+
+Try creating an **invalid** pipeline to verify validation works:
+
+```bash
+# Create a pipeline WITHOUT a required field
+kubectl apply -f - <<EOF
+apiVersion: bento.bentocrd.dev/v1beta1
+kind: BentoPipeline
+metadata:
+  name: invalid-pipeline
+spec:
+  replicas: 1
+  input:
+    type: file
+    config: {}
+  pipeline:
+    definition: "root = this"
+  # NOTE: Missing "output" field
 EOF
 ```
 
-### 4. Monitor Your Pipeline
-
-```bash
-# Watch pipeline status
-kubectl get bentopipeline quickstart --watch
-
-# Detailed status
-kubectl describe bp quickstart
-
-# Check pod logs
-kubectl logs -l bentopipeline=quickstart -f
+**Expected result**: You should get an error like:
+```
+BentoPipeline "invalid-pipeline" is invalid:
+spec.output: Required value
 ```
 
-### 5. Check Metrics (if enabled)
+✅ **This means webhook validation is working!**
+
+### Step 4: Test with Bloblang Transformation
 
 ```bash
-# Enable metrics
-kubectl patch bp quickstart -p '{"spec":{"metrics":true}}'
-
-# Port-forward to prometheus endpoint
-kubectl port-forward -l bentopipeline=quickstart 4195:4195
-
-# In another terminal
-curl http://localhost:4195/metrics | grep benthos
+# Create a pipeline with Bloblang transformation
+kubectl apply -f - <<EOF
+apiVersion: bento.bentocrd.dev/v1beta1
+kind: BentoPipeline
+metadata:
+  name: transform-pipeline
+spec:
+  image: jeffail/benthos:latest
+  replicas: 1
+  
+  input:
+    type: file
+    config: |
+      {
+        "paths": ["/tmp/input.jsonl"]
+      }
+  
+  output:
+    type: file
+    config: |
+      {
+        "path": "/tmp/output.jsonl"
+      }
+  
+  pipeline:
+    definition: |
+      root = {
+        "original": this,
+        "timestamp": now(),
+        "id": this.id | error("missing id field")
+      }
+EOF
 ```
+
+---
+
+## Monitor Your Pipeline
+
+```bash
+# Get status of all pipelines
+kubectl get bentopipelines
+
+# Watch pipeline status in real-time
+kubectl get bentopipelines -w
+
+# Get detailed information
+kubectl describe bentopipeline my-first-pipeline
+
+# View ConfigMap with Bento configuration
+kubectl get configmap my-first-pipeline-config -o yaml | grep -A 100 "bento.yaml"
+
+# View pod logs
+kubectl logs -l bentopipeline=my-first-pipeline -f
+
+# Get metrics (if enabled)
+kubectl patch bentopipeline my-first-pipeline -p '{"spec":{"metrics":true}}'
+```
+
+---
+
+## Production Examples
+
+### Example 1: Kafka to CSV
+
+```yaml
+apiVersion: bento.bentocrd.dev/v1beta1
+kind: BentoPipeline
+metadata:
+  name: kafka-to-csv
+spec:
+  image: jeffail/benthos:latest
+  replicas: 2
+  
+  input:
+    type: kafka
+    config: |
+      {
+        "addresses": ["kafka-broker:9092"],
+        "topics": ["events"],
+        "consumer_group": "bentocrd-kafka-csv"
+      }
+  
+  output:
+    type: file
+    config: |
+      {
+        "path": "/data/events-${!timestamp_unix}.csv"
+      }
+  
+  pipeline:
+    definition: |
+      root = {
+        "timestamp": this.ts,
+        "user_id": this.uid,
+        "event_type": this.type,
+        "data": this.payload | @base64
+      }
+```
+
+### Example 2: GCP Pub/Sub with Credentials
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gcp-credentials
+type: Opaque
+stringData:
+  key.json: |
+    {
+      "type": "service_account",
+      "project_id": "my-project",
+      "private_key_id": "...",
+      "private_key": "...",
+      "client_email": "..."
+    }
+---
+apiVersion: bento.bentocrd.dev/v1beta1
+kind: BentoPipeline
+metadata:
+  name: gcp-pubsub-processor
+spec:
+  image: jeffail/benthos:latest
+  replicas: 2
+  
+  input:
+    type: gcp_pubsub
+    config: |
+      {
+        "project": "my-project",
+        "subscription": "my-subscription"
+      }
+  
+  output:
+    type: http_client
+    config: |
+      {
+        "url": "https://api.example.com/events",
+        "verb": "POST"
+      }
+  
+  pipeline:
+    definition: |
+      root = {
+        "event_id": uuid_v4(),
+        "timestamp": now(),
+        "data": this,
+        "processed": true
+      }
+```
+
+---
+
+## Cleanup
+
+```bash
+# Delete a pipeline
+kubectl delete bentopipeline my-first-pipeline
+
+# Delete all pipelines
+kubectl delete bentopipelines --all
+
+# Delete the entire operator (keeps cluster)
+kubectl delete -k config/default/ -n bentocrd-system
+
+# Delete the Kind cluster (if using local testing)
+kind delete cluster --name bentocrd
+```
+
+---
+
+## Common Errors & Solutions
+
+### Error: `ImagePullBackOff` or `ErrImagePull`
+
+**Cause**: Kubernetes can't find the docker image
+
+**Solution**:
+```bash
+# For Kind clusters, load the image:
+kind load docker-image bentocrd:v0.1.0 --name bentocrd
+
+# Update imagePullPolicy to IfNotPresent for local images:
+kubectl patch deployment bentocrd-controller-manager \
+  -n bentocrd-system \
+  -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","imagePullPolicy":"IfNotPresent"}]}}}}'
+
+# Restart pods
+kubectl delete pods -n bentocrd-system --all
+```
+
+### Error: `ContainerCreating` (stuck for long time)
+
+**Cause**: Usually missing webhook certificate or volume mounts
+
+**Solution**:
+```bash
+# Create webhook certificate if missing:
+openssl genrsa -out tls.key 2048 2>/dev/null && \
+openssl req -new -x509 -key tls.key -out tls.crt -days 365 \
+  -subj "/CN=bentocrd-webhook-service.bentocrd-system.svc" 2>/dev/null && \
+kubectl create secret tls webhook-server-cert \
+  --cert=tls.crt --key=tls.key -n bentocrd-system && \
+rm tls.key tls.crt
+
+# Restart pods
+kubectl delete pods -n bentocrd-system --all
+```
+
+### Error: `BentoPipeline "xxx" is invalid: spec.input: Required value`
+
+**Cause**: Missing required field in BentoPipeline spec
+
+**Solution**: Ensure your BentoPipeline has all required fields:
+- `spec.input.type` - Input connector type
+- `spec.input.config` - Input configuration
+- `spec.output.type` - Output connector type
+- `spec.output.config` - Output configuration
+- `spec.pipeline.definition` - Bloblang transformation
+
+### Error: CRD not found / webhook not registering
+
+**Cause**: Controller not running, or CRD not applied
+
+**Solution**:
+```bash
+# Apply CRD
+kubectl apply -f config/crd/bases/bento.bentocrd.dev_bentopipelines.yaml
+
+# Check controller is running
+kubectl get pods -n bentocrd-system
+
+# Check webhook logs
+kubectl logs -n bentocrd-system deployment/bentocrd-controller-manager | grep -i webhook
+```
+
+---
+
+## Next Steps
+
+1. **Read the [ARCHITECTURE.md](./ARCHITECTURE.md)** - Understand how the operator works
+2. **Explore [FEATURES.md](./FEATURES.md)** - Learn about advanced capabilities
+3. **Check [TESTING_GUIDE.md](./TESTING_GUIDE.md)** - Run comprehensive tests
+4. **See [config/samples/](./config/samples/)** - More example pipelines
+
+---
+
+## Need Help?
+
+- Check logs: `kubectl logs -n bentocrd-system deployment/bentocrd-controller-manager -f`
+- Describe resources: `kubectl describe bentopipeline <name>`
+- View events: `kubectl get events -n bentocrd-system`
+- Review [README.md](./README.md) for API reference
 
 ## Common Examples
 
